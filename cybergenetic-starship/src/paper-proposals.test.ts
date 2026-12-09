@@ -165,6 +165,33 @@ assert.equal(clean.payload.mode, 'PAPER');
 const sources = ['execution-policy.ts', 'runtime.ts', 'paper-proposals.ts'].map(name => readFileSync(new URL(`./${name}`, import.meta.url), 'utf8')).join('\n');
 assert.equal(/\bfetch\s*\(|placeOrder|signOrder|orders_create|child_process/.test(sources), false);
 
+function rawExchange(port: number, payload: Buffer): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sock = connectTcp(port, '127.0.0.1');
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    const timer = setTimeout(() => {
+      sock.destroy();
+      finish();
+    }, 2000);
+    sock.on('data', chunk => chunks.push(chunk));
+    sock.on('error', error => {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ECONNRESET' || code === 'EPIPE') finish();
+      else reject(error);
+    });
+    sock.on('end', finish);
+    sock.on('close', finish);
+    sock.write(payload);
+  });
+}
+
 function call(port: number, method: string, path: string, body?: unknown): Promise<{status: number; json: Record<string, unknown>}> {
   const data = body === undefined ? null : JSON.stringify(body);
   return new Promise((resolve, reject) => {
@@ -259,33 +286,21 @@ try {
     `POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${MAX_BODY + 64}\r\nConnection: keep-alive\r\n\r\n` +
     `${'a'.repeat(MAX_BODY + 1)}GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n`,
   );
-  const limited = await new Promise<string>((resolve, reject) => {
-    const sock = connectTcp(port, '127.0.0.1');
-    const chunks: Buffer[] = [];
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(Buffer.concat(chunks).toString('utf8'));
-    };
-    const timer = setTimeout(() => {
-      sock.destroy();
-      finish();
-    }, 2000);
-    sock.on('data', chunk => chunks.push(chunk));
-    sock.on('error', error => {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ECONNRESET' || code === 'EPIPE') finish();
-      else reject(error);
-    });
-    sock.on('end', finish);
-    sock.on('close', finish);
-    sock.write(overflow);
-  });
+  const limited = await rawExchange(port, overflow);
   assert.equal(limited.includes('413'), true);
   assert.equal(limited.includes('body_too_large'), true);
   assert.equal(limited.includes('200 OK'), false);
+
+  const chunkData = Buffer.alloc(MAX_BODY + 1, 0x61);
+  const chunked = Buffer.concat([
+    Buffer.from(`POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n${chunkData.length.toString(16)}\r\n`),
+    chunkData,
+    Buffer.from('\r\n0\r\n\r\nGET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n'),
+  ]);
+  const chunkedLimited = await rawExchange(port, chunked);
+  assert.equal(chunkedLimited.includes('413'), true);
+  assert.equal(chunkedLimited.includes('body_too_large'), true);
+  assert.equal(chunkedLimited.includes('200 OK'), false);
 
   const approved = await call(port, 'POST', `/approval/${encodeURIComponent(String(trades[0].approvalId))}`, {
     status: 'APPROVED',

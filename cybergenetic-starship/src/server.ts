@@ -10,23 +10,54 @@ function json(res: ServerResponse, code: number, data: unknown) {
   res.end(JSON.stringify(data));
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   const declared = req.headers['content-length'];
-  if (Array.isArray(declared) || (declared !== undefined && !/^\d+$/.test(declared))) throw new Error('invalid_json');
-  if (declared !== undefined && Number(declared) > MAX_BODY) throw new Error('body_too_large');
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-    total += buf.length;
-    if (total > MAX_BODY) throw new Error('body_too_large');
-    chunks.push(buf);
-  }
-  const raw = Buffer.concat(chunks).toString('utf8');
-  if (!raw) return {};
-  const parsed: unknown = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_json');
-  return parsed as Record<string, unknown>;
+  if (Array.isArray(declared) || (declared !== undefined && !/^\d+$/.test(declared))) return Promise.reject(new Error('invalid_json'));
+  if (declared !== undefined && Number(declared) > MAX_BODY) return Promise.reject(new Error('body_too_large'));
+  // Do not use for-await here. Leaving that loop destroys the request before
+  // the caller can write a 413, so a chunked oversize body becomes a reset.
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      req.pause();
+      reject(error);
+    };
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      total += buf.length;
+      if (total > MAX_BODY) {
+        fail(new Error('body_too_large'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new Error('invalid_json'));
+          return;
+        }
+        resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(new Error('invalid_json'));
+      }
+    });
+    req.on('error', error => fail(error instanceof Error ? error : new Error('bad_request')));
+    req.on('aborted', () => fail(new Error('bad_request')));
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
