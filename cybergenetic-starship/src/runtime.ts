@@ -3,23 +3,43 @@ import {createEvent, hashEvent, makeDNA} from './dna.js';
 import {approvalEffect, assertLiveExecutionDisabled, isPaperExecution} from './execution-policy.js';
 
 const FORBIDDEN_PAYLOAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_PAYLOAD_DEPTH = 16;
 
 function asPayload(value: object): Record<string, unknown> {
   if (Array.isArray(value)) throw new Error('invalid_payload');
-  // Null prototype plus defineProperty: assigning a "__proto__" key must not
-  // change the object's prototype. Those keys are rejected so they also cannot
-  // ride along outside the sealed own-property hash.
-  const payload = Object.create(null) as Record<string, unknown>;
+  const sealed = sanitizeValue(value, 0);
+  if (!sealed || typeof sealed !== 'object' || Array.isArray(sealed)) throw new Error('invalid_payload');
+  freezeSealed(sealed);
+  return sealed as Record<string, unknown>;
+}
+
+function sanitizeValue(value: unknown, depth: number): unknown {
+  if (depth > MAX_PAYLOAD_DEPTH) throw new Error('invalid_payload');
+  if (value === null) return null;
+  if (typeof value === 'function' || typeof value === 'symbol' || typeof value === 'bigint') throw new Error('invalid_payload');
+  if (Array.isArray(value)) return value.map(item => sanitizeValue(item, depth + 1));
+  if (typeof value !== 'object') return value;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) throw new Error('invalid_payload');
+  // Null prototype plus defineProperty: a "__proto__" key must not change the
+  // copy's prototype, at this level or inside nested objects.
+  const copy = Object.create(null) as Record<string, unknown>;
   for (const key of Object.keys(value)) {
     if (FORBIDDEN_PAYLOAD_KEYS.has(key)) throw new Error('invalid_payload');
-    Object.defineProperty(payload, key, {
-      value: (value as Record<string, unknown>)[key],
+    Object.defineProperty(copy, key, {
+      value: sanitizeValue((value as Record<string, unknown>)[key], depth + 1),
       enumerable: true,
       writable: true,
       configurable: true,
     });
   }
-  return payload;
+  return copy;
+}
+
+function freezeSealed(value: unknown): void {
+  if (!value || typeof value !== 'object') return;
+  for (const key of Object.keys(value as object)) freezeSealed((value as Record<string, unknown>)[key]);
+  Object.freeze(value);
 }
 
 export class StarshipRuntime {
@@ -51,7 +71,7 @@ export class StarshipRuntime {
     if (intent === 'EXECUTE') {
       assertLiveExecutionDisabled();
       if (!isPaperExecution(body)) {
-        this.ingest(source, subject, 'OBSERVE', 'LIVE_EXECUTION_REFUSED', {
+        this.commit(source, subject, 'OBSERVE', 'LIVE_EXECUTION_REFUSED', {
           refusedAction: action,
           reason: 'live_execution_disabled',
           liveExecutionEnabled: false,
@@ -59,6 +79,21 @@ export class StarshipRuntime {
         throw new Error('live_execution_disabled');
       }
     }
+    return this.commit(source, subject, intent, action, body, authority, capabilities, policyDomain, approvalReason);
+  }
+
+  private commit(
+    source: string,
+    subject: string,
+    intent: Intent,
+    action: string,
+    payload: object,
+    authority: 1 | 2 | 3 | 4 | 5,
+    capabilities: string[],
+    policyDomain: string,
+    approvalReason?: string,
+  ) {
+    const body = asPayload(payload);
     // Authority must not clear human approval. Passing `authority >= 3` here
     // auto-approved every EXECUTE from level 1–2 proposers, so those intents
     // never entered the PENDING queue.
@@ -98,7 +133,7 @@ export class StarshipRuntime {
     const e = this.events.find(x => x.id === a.eventId);
     if (status === 'APPROVED' && e?.intent === 'EXECUTE') {
       approvalEffect();
-      if (!isPaperExecution(e.payload)) throw new Error('live_execution_disabled');
+      if (!this.verify(e) || !isPaperExecution(e.payload)) throw new Error('live_execution_disabled');
     }
     a.status = status;
     a.decidedAt = new Date().toISOString();

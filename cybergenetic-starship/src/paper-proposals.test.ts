@@ -102,6 +102,8 @@ assert.throws(
 );
 assert.equal(starship.runtime.events.some(event => event.action === 'LIVE_EXECUTION_REFUSED'), true);
 assert.equal(starship.runtime.events.some(event => event.intent === 'EXECUTE' && event.action === 'ORDER'), false);
+assert.equal(starship.recorder.export().frames.some(frame => frame.payload.reason === 'live_execution_disabled'), true);
+assert.equal(starship.recorder.verify(), true);
 
 const inherited = Object.create({
   mode: 'PAPER',
@@ -117,6 +119,13 @@ const inherited = Object.create({
   capitalMode: 'PAPER_NOTIONAL',
 }) as Record<string, unknown>;
 assert.equal(isPaperExecution(inherited), false);
+assert.equal(isPaperExecution(paperPayload({note: 'extra'})), false);
+const inheritedRuntime = new StarshipRuntime();
+assert.throws(
+  () => inheritedRuntime.ingest('DESK', 'BTC-USD', 'EXECUTE', 'ORDER', inherited, 2, ['TRADE'], 'TRADING'),
+  /invalid_payload/,
+);
+assert.equal(inheritedRuntime.events.some(event => event.intent === 'EXECUTE'), false);
 const protoKey = JSON.parse('{"__proto__":{"mode":"PAPER","side":"BUY","symbol":"BTC-USD","strategy":"evil","size":1,"price":100,"notional":100,"strength":1,"venue":"NONE","liveExecution":false,"capitalMode":"PAPER_NOTIONAL"}}') as object;
 const beforeProto = starship.runtime.events.length;
 assert.throws(
@@ -124,16 +133,23 @@ assert.throws(
   /invalid_payload/,
 );
 assert.equal(starship.runtime.events.length, beforeProto);
-assert.equal(starship.runtime.snapshot().pendingApprovals.every(item => item.reason.includes('evil') === false), true);
+const nestedProto = JSON.parse('{"wrapper":{"__proto__":{"malicious":true}}}') as object;
+assert.throws(
+  () => new StarshipRuntime().ingest('DESK', 'BTC-USD', 'OBSERVE', 'NOTE', nestedProto, 2, ['AUDIT'], 'GENERAL'),
+  /invalid_payload/,
+);
 
 const manual = new StarshipRuntime();
 const queued = manual.ingest('PAPER-manual', 'BTC-USD', 'EXECUTE', 'PAPER_PROPOSE', paperPayload(), 2, ['PAPER_PROPOSE'], 'PAPER_TRADING');
 assert.equal(queued.decision, 'ESCALATE');
 assert.equal(queued.dna.humanApprovalRequired, true);
+assert.equal(Object.isFrozen(queued.payload), true);
+assert.equal(manual.verify(queued), true);
 const approvalId = manual.snapshot().pendingApprovals[0].id;
-queued.payload.mode = 'LIVE';
-queued.payload.liveExecution = true;
-queued.payload.venue = 'COINBASE';
+assert.throws(() => { queued.payload.mode = 'LIVE'; }, TypeError);
+assert.equal(queued.payload.mode, 'PAPER');
+assert.equal(queued.payload.venue, 'NONE');
+queued.payload = {mode: 'LIVE', liveExecution: true, venue: 'COINBASE'};
 assert.throws(() => manual.decide(approvalId, 'APPROVED', 'OPERATOR'), /live_execution_disabled/);
 assert.equal(manual.snapshot().pendingApprovals[0].status, 'PENDING');
 

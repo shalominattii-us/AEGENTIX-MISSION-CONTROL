@@ -28,11 +28,28 @@ export function assertLiveExecutionDisabled(): void {
   }
 }
 
+const PAPER_FIELDS = new Set([
+  'capitalMode',
+  'liveExecution',
+  'mode',
+  'notional',
+  'price',
+  'side',
+  'size',
+  'strategy',
+  'strength',
+  'symbol',
+  'venue',
+]);
+
 function own(payload: object, key: string): unknown {
   return Object.hasOwn(payload, key) ? (payload as Record<string, unknown>)[key] : undefined;
 }
 
 export function isPaperExecution(payload: Record<string, unknown>): payload is PaperExecutionPayload & Record<string, unknown> {
+  for (const key of Object.keys(payload)) {
+    if (!PAPER_FIELDS.has(key)) return false;
+  }
   const mode = own(payload, 'mode');
   const side = own(payload, 'side');
   const symbol = own(payload, 'symbol');
