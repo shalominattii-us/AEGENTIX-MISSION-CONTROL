@@ -1,4 +1,5 @@
 import {createServer, type IncomingMessage, type ServerResponse} from 'node:http';
+import type {Socket} from 'node:net';
 import {createStarship} from './starship.js';
 import {approvalEffect} from './execution-policy.js';
 import {listPendingPaperTrades, PaperProposalEngine, parsePrices, parseStrategy, resolveTradingMode} from './paper-proposals.js';
@@ -10,10 +11,39 @@ function json(res: ServerResponse, code: number, data: unknown) {
   res.end(JSON.stringify(data));
 }
 
-function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+const BODY_TOO_LARGE = JSON.stringify({
+  error: 'body_too_large',
+  simulationOnly: true,
+  liveExecutionEnabled: false,
+  routedToExchange: false,
+});
+
+const oversizedSockets = new WeakSet<Socket>();
+
+function closeOversized(req: IncomingMessage, res: ServerResponse): void {
+  const socket = req.socket;
+  if (socket) oversizedSockets.add(socket);
+  if (!res.writableEnded) {
+    res.writeHead(413, {
+      'content-type': 'application/json',
+      connection: 'close',
+      'content-length': Buffer.byteLength(BODY_TOO_LARGE),
+      'access-control-allow-origin': '*',
+    });
+    res.end(BODY_TOO_LARGE);
+  }
+  // The parser can already have the next request from this packet. Destroying
+  // the socket does not cancel that request, so the handler below drops it.
+  if (socket && !socket.destroyed) socket.destroy();
+}
+
+function readJson(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown>> {
   const declared = req.headers['content-length'];
   if (Array.isArray(declared) || (declared !== undefined && !/^\d+$/.test(declared))) return Promise.reject(new Error('invalid_json'));
-  if (declared !== undefined && Number(declared) > MAX_BODY) return Promise.reject(new Error('body_too_large'));
+  if (declared !== undefined && Number(declared) > MAX_BODY) {
+    closeOversized(req, res);
+    return Promise.reject(new Error('body_too_large'));
+  }
   // Do not use for-await here. Leaving that loop destroys the request before
   // the caller can write a 413, so a chunked oversize body becomes a reset.
   return new Promise((resolve, reject) => {
@@ -31,7 +61,9 @@ function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
       const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
       total += buf.length;
       if (total > MAX_BODY) {
-        fail(new Error('body_too_large'));
+        settled = true;
+        closeOversized(req, res);
+        reject(new Error('body_too_large'));
         return;
       }
       chunks.push(buf);
@@ -67,6 +99,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function createOperatorApi(starship = createStarship()) {
   const engine = new PaperProposalEngine(starship.runtime);
   const server = createServer(async (req, res) => {
+    if (req.socket && oversizedSockets.has(req.socket)) {
+      if (!res.writableEnded) res.destroy();
+      if (!req.socket.destroyed) req.socket.destroy();
+      return;
+    }
     try {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       if (req.method === 'GET' && url.pathname === '/health') {
@@ -91,7 +128,7 @@ export function createOperatorApi(starship = createStarship()) {
       }
       if (req.method === 'GET' && url.pathname === '/recorder') return json(res, 200, starship.recorder.export());
       if (req.method === 'POST' && url.pathname === '/paper/evaluate') {
-        const body = await readJson(req);
+        const body = await readJson(req, res);
         const mode = resolveTradingMode(body.mode);
         const result = engine.evaluate(parseStrategy(body.strategy), parsePrices(body.prices), mode);
         return json(res, result.queued ? 201 : 200, {
@@ -103,7 +140,7 @@ export function createOperatorApi(starship = createStarship()) {
         });
       }
       if (req.method === 'POST' && url.pathname === '/event') {
-        const body = await readJson(req);
+        const body = await readJson(req, res);
         const payload = isRecord(body.payload) ? body.payload : {};
         const intent = body.intent ?? 'OBSERVE';
         const authority = body.authority ?? 2;
@@ -132,7 +169,7 @@ export function createOperatorApi(starship = createStarship()) {
         return json(res, 201, {simulationOnly: true, liveExecutionEnabled: false, event});
       }
       if (req.method === 'POST' && url.pathname.startsWith('/approval/')) {
-        const body = await readJson(req);
+        const body = await readJson(req, res);
         const status = body.status;
         if (status !== 'APPROVED' && status !== 'DENIED' && status !== 'ESCALATED') throw new Error('invalid_status');
         const id = decodeURIComponent(url.pathname.split('/').pop() ?? '');
@@ -143,21 +180,7 @@ export function createOperatorApi(starship = createStarship()) {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'bad_request';
       if (message === 'body_too_large') {
-        // Stop reading and close. A keep-alive socket must not parse the unread
-        // tail as the next request.
-        if (!res.headersSent) {
-          res.writeHead(413, {
-            'content-type': 'application/json',
-            connection: 'close',
-            'access-control-allow-origin': '*',
-          });
-        }
-        res.end(JSON.stringify({
-          error: 'body_too_large',
-          simulationOnly: true,
-          liveExecutionEnabled: false,
-          routedToExchange: false,
-        }), () => req.destroy());
+        closeOversized(req, res);
         return;
       }
       const code = message === 'live_execution_disabled' ? 403 : 400;

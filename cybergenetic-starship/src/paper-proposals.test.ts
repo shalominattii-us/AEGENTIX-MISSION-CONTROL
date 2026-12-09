@@ -292,15 +292,18 @@ try {
   assert.equal(limited.includes('200 OK'), false);
 
   const chunkData = Buffer.alloc(MAX_BODY + 1, 0x61);
+  const pipelinedEvaluate = JSON.stringify({mode: 'PAPER', strategy: btc, prices: [100, 101, 103]});
+  const beforePipeline = listPendingPaperTrades(api.starship.runtime).length;
   const chunked = Buffer.concat([
     Buffer.from(`POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n${chunkData.length.toString(16)}\r\n`),
     chunkData,
-    Buffer.from('\r\n0\r\n\r\nGET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n'),
+    Buffer.from(`\r\n0\r\n\r\nPOST /paper/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(pipelinedEvaluate)}\r\nConnection: close\r\n\r\n${pipelinedEvaluate}`),
   ]);
   const chunkedLimited = await rawExchange(port, chunked);
   assert.equal(chunkedLimited.includes('413'), true);
   assert.equal(chunkedLimited.includes('body_too_large'), true);
-  assert.equal(chunkedLimited.includes('200 OK'), false);
+  assert.equal(chunkedLimited.includes('201 Created'), false);
+  assert.equal(listPendingPaperTrades(api.starship.runtime).length, beforePipeline);
 
   const approved = await call(port, 'POST', `/approval/${encodeURIComponent(String(trades[0].approvalId))}`, {
     status: 'APPROVED',
