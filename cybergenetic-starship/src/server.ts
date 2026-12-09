@@ -3,7 +3,7 @@ import {createStarship} from './starship.js';
 import {approvalEffect} from './execution-policy.js';
 import {listPendingPaperTrades, PaperProposalEngine, parsePrices, parseStrategy, resolveTradingMode} from './paper-proposals.js';
 
-const MAX_BODY = 262144;
+export const MAX_BODY = 262144;
 
 function json(res: ServerResponse, code: number, data: unknown) {
   res.writeHead(code, {'content-type': 'application/json', 'access-control-allow-origin': '*'});
@@ -11,6 +11,9 @@ function json(res: ServerResponse, code: number, data: unknown) {
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const declared = req.headers['content-length'];
+  if (Array.isArray(declared) || (declared !== undefined && !/^\d+$/.test(declared))) throw new Error('invalid_json');
+  if (declared !== undefined && Number(declared) > MAX_BODY) throw new Error('body_too_large');
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -108,6 +111,24 @@ export function createOperatorApi(starship = createStarship()) {
       json(res, 404, {error: 'not_found'});
     } catch (error) {
       const message = error instanceof Error ? error.message : 'bad_request';
+      if (message === 'body_too_large') {
+        // Stop reading and close. A keep-alive socket must not parse the unread
+        // tail as the next request.
+        if (!res.headersSent) {
+          res.writeHead(413, {
+            'content-type': 'application/json',
+            connection: 'close',
+            'access-control-allow-origin': '*',
+          });
+        }
+        res.end(JSON.stringify({
+          error: 'body_too_large',
+          simulationOnly: true,
+          liveExecutionEnabled: false,
+          routedToExchange: false,
+        }), () => req.destroy());
+        return;
+      }
       const code = message === 'live_execution_disabled' ? 403 : 400;
       json(res, code, {error: message, simulationOnly: true, liveExecutionEnabled: false, routedToExchange: false});
     }

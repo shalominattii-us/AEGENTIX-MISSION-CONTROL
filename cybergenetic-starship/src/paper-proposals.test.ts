@@ -1,12 +1,12 @@
 import {strict as assert} from 'node:assert';
 import {readFileSync} from 'node:fs';
 import {request as httpRequest} from 'node:http';
-import type {AddressInfo} from 'node:net';
+import {connect as connectTcp, type AddressInfo} from 'node:net';
 import {createStarship} from './starship.js';
 import {StarshipRuntime} from './runtime.js';
 import {isPaperExecution, LIVE_EXECUTION_ENABLED} from './execution-policy.js';
 import {listPendingPaperTrades, PaperProposalEngine, readSignal, resolveTradingMode, type StrategySpec} from './paper-proposals.js';
-import {createOperatorApi} from './server.js';
+import {createOperatorApi, MAX_BODY} from './server.js';
 
 const btc: StrategySpec = {id: 'momentum-btc', symbol: 'BTC-USD', threshold: 0.02, paperNotional: 1000};
 const eth: StrategySpec = {id: 'momentum-eth', symbol: 'ETH-USD', threshold: 0.05, paperNotional: 250};
@@ -254,6 +254,38 @@ try {
   assert.equal(poisoned.status, 400);
   assert.equal(poisoned.json.error, 'invalid_payload');
   assert.equal(poisoned.json.routedToExchange, false);
+
+  const overflow = Buffer.from(
+    `POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${MAX_BODY + 64}\r\nConnection: keep-alive\r\n\r\n` +
+    `${'a'.repeat(MAX_BODY + 1)}GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n`,
+  );
+  const limited = await new Promise<string>((resolve, reject) => {
+    const sock = connectTcp(port, '127.0.0.1');
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    const timer = setTimeout(() => {
+      sock.destroy();
+      finish();
+    }, 2000);
+    sock.on('data', chunk => chunks.push(chunk));
+    sock.on('error', error => {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ECONNRESET' || code === 'EPIPE') finish();
+      else reject(error);
+    });
+    sock.on('end', finish);
+    sock.on('close', finish);
+    sock.write(overflow);
+  });
+  assert.equal(limited.includes('413'), true);
+  assert.equal(limited.includes('body_too_large'), true);
+  assert.equal(limited.includes('200 OK'), false);
 
   const approved = await call(port, 'POST', `/approval/${encodeURIComponent(String(trades[0].approvalId))}`, {
     status: 'APPROVED',
