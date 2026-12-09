@@ -2,10 +2,23 @@ import type {Agent, CyberEvent, Decision, Approval, Plugin, Intent} from './type
 import {createEvent, hashEvent, makeDNA} from './dna.js';
 import {approvalEffect, assertLiveExecutionDisabled, isPaperExecution} from './execution-policy.js';
 
+const FORBIDDEN_PAYLOAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function asPayload(value: object): Record<string, unknown> {
   if (Array.isArray(value)) throw new Error('invalid_payload');
-  const payload: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value)) payload[key] = entry;
+  // Null prototype plus defineProperty: assigning a "__proto__" key must not
+  // change the object's prototype. Those keys are rejected so they also cannot
+  // ride along outside the sealed own-property hash.
+  const payload = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PAYLOAD_KEYS.has(key)) throw new Error('invalid_payload');
+    Object.defineProperty(payload, key, {
+      value: (value as Record<string, unknown>)[key],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
   return payload;
 }
 

@@ -4,7 +4,7 @@ import {request as httpRequest} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {createStarship} from './starship.js';
 import {StarshipRuntime} from './runtime.js';
-import {LIVE_EXECUTION_ENABLED} from './execution-policy.js';
+import {isPaperExecution, LIVE_EXECUTION_ENABLED} from './execution-policy.js';
 import {listPendingPaperTrades, PaperProposalEngine, readSignal, resolveTradingMode, type StrategySpec} from './paper-proposals.js';
 import {createOperatorApi} from './server.js';
 
@@ -102,6 +102,29 @@ assert.throws(
 );
 assert.equal(starship.runtime.events.some(event => event.action === 'LIVE_EXECUTION_REFUSED'), true);
 assert.equal(starship.runtime.events.some(event => event.intent === 'EXECUTE' && event.action === 'ORDER'), false);
+
+const inherited = Object.create({
+  mode: 'PAPER',
+  side: 'BUY',
+  symbol: 'BTC-USD',
+  strategy: 'evil',
+  size: 1,
+  price: 100,
+  notional: 100,
+  strength: 1,
+  venue: 'NONE',
+  liveExecution: false,
+  capitalMode: 'PAPER_NOTIONAL',
+}) as Record<string, unknown>;
+assert.equal(isPaperExecution(inherited), false);
+const protoKey = JSON.parse('{"__proto__":{"mode":"PAPER","side":"BUY","symbol":"BTC-USD","strategy":"evil","size":1,"price":100,"notional":100,"strength":1,"venue":"NONE","liveExecution":false,"capitalMode":"PAPER_NOTIONAL"}}') as object;
+const beforeProto = starship.runtime.events.length;
+assert.throws(
+  () => starship.runtime.ingest('DESK', 'BTC-USD', 'EXECUTE', 'ORDER', protoKey, 2, ['TRADE'], 'TRADING'),
+  /invalid_payload/,
+);
+assert.equal(starship.runtime.events.length, beforeProto);
+assert.equal(starship.runtime.snapshot().pendingApprovals.every(item => item.reason.includes('evil') === false), true);
 
 const manual = new StarshipRuntime();
 const queued = manual.ingest('PAPER-manual', 'BTC-USD', 'EXECUTE', 'PAPER_PROPOSE', paperPayload(), 2, ['PAPER_PROPOSE'], 'PAPER_TRADING');
@@ -209,6 +232,12 @@ try {
   });
   assert.equal(refused.status, 403);
   assert.equal(refused.json.routedToExchange, false);
+
+  const protoBody = JSON.parse('{"source":"DESK","subject":"BTC-USD","intent":"EXECUTE","action":"ORDER","authority":2,"capabilities":["TRADE"],"payload":{"__proto__":{"mode":"PAPER","side":"BUY","symbol":"BTC-USD","strategy":"evil","size":1,"price":100,"notional":100,"strength":1,"venue":"NONE","liveExecution":false,"capitalMode":"PAPER_NOTIONAL"}}}') as object;
+  const poisoned = await call(port, 'POST', '/event', protoBody);
+  assert.equal(poisoned.status, 400);
+  assert.equal(poisoned.json.error, 'invalid_payload');
+  assert.equal(poisoned.json.routedToExchange, false);
 
   const approved = await call(port, 'POST', `/approval/${encodeURIComponent(String(trades[0].approvalId))}`, {
     status: 'APPROVED',
