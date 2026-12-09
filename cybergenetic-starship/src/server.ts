@@ -7,6 +7,7 @@ import {listPendingPaperTrades, PaperProposalEngine, parsePrices, parseStrategy,
 export const MAX_BODY = 262144;
 
 function json(res: ServerResponse, code: number, data: unknown) {
+  if (res.writableEnded || res.destroyed || res.socket?.destroyed) return;
   res.writeHead(code, {'content-type': 'application/json', 'access-control-allow-origin': '*'});
   res.end(JSON.stringify(data));
 }
@@ -19,22 +20,59 @@ const BODY_TOO_LARGE = JSON.stringify({
 });
 
 const oversizedSockets = new WeakSet<Socket>();
+const armedSockets = new WeakSet<Socket>();
+const flushPending = new WeakSet<Socket>();
+const inflight = new WeakMap<Socket, number>();
+
+function arm(req: IncomingMessage, res: ServerResponse): void {
+  res.on('error', () => {});
+  req.on('error', () => {});
+  const socket = req.socket;
+  if (socket && !armedSockets.has(socket)) {
+    armedSockets.add(socket);
+    socket.on('error', () => {});
+  }
+}
+
+function track(socket: Socket): void {
+  inflight.set(socket, (inflight.get(socket) ?? 0) + 1);
+}
+
+function maybeDestroy(socket: Socket | null): void {
+  if (!socket || socket.destroyed || flushPending.has(socket)) return;
+  if ((inflight.get(socket) ?? 0) > 0) return;
+  if (oversizedSockets.has(socket)) socket.destroy();
+}
+
+function release(socket: Socket | null): void {
+  if (!socket) return;
+  const left = (inflight.get(socket) ?? 1) - 1;
+  if (left > 0) {
+    inflight.set(socket, left);
+    return;
+  }
+  inflight.delete(socket);
+  maybeDestroy(socket);
+}
 
 function closeOversized(req: IncomingMessage, res: ServerResponse): void {
   const socket = req.socket;
   if (socket) oversizedSockets.add(socket);
-  if (!res.writableEnded) {
+  if (socket && !res.writableEnded && !socket.destroyed && !flushPending.has(socket)) {
+    flushPending.add(socket);
     res.writeHead(413, {
       'content-type': 'application/json',
       connection: 'close',
       'content-length': Buffer.byteLength(BODY_TOO_LARGE),
       'access-control-allow-origin': '*',
     });
-    res.end(BODY_TOO_LARGE);
+    res.end(BODY_TOO_LARGE, () => {
+      if (socket) flushPending.delete(socket);
+      maybeDestroy(socket);
+    });
+    return;
   }
-  // The parser can already have the next request from this packet. Destroying
-  // the socket does not cancel that request, so the handler below drops it.
-  if (socket && !socket.destroyed) socket.destroy();
+  maybeDestroy(socket);
 }
 
 function readJson(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown>> {
@@ -99,11 +137,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function createOperatorApi(starship = createStarship()) {
   const engine = new PaperProposalEngine(starship.runtime);
   const server = createServer(async (req, res) => {
-    if (req.socket && oversizedSockets.has(req.socket)) {
-      if (!res.writableEnded) res.destroy();
-      if (!req.socket.destroyed) req.socket.destroy();
-      return;
-    }
+    arm(req, res);
+    const socket = req.socket;
+    if (socket && oversizedSockets.has(socket)) return;
+    if (socket) track(socket);
     try {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       if (req.method === 'GET' && url.pathname === '/health') {
@@ -185,6 +222,8 @@ export function createOperatorApi(starship = createStarship()) {
       }
       const code = message === 'live_execution_disabled' ? 403 : 400;
       json(res, code, {error: message, simulationOnly: true, liveExecutionEnabled: false, routedToExchange: false});
+    } finally {
+      release(socket);
     }
   });
   return {server, starship, engine};

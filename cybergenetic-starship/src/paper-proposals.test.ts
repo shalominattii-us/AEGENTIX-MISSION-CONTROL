@@ -305,6 +305,26 @@ try {
   assert.equal(chunkedLimited.includes('201 Created'), false);
   assert.equal(listPendingPaperTrades(api.starship.runtime).length, beforePipeline);
 
+  const firstEvaluate = JSON.stringify({mode: 'PAPER', strategy: {id: 'pipeline-ok', symbol: 'SOL-USD', threshold: 0.02, paperNotional: 20}, prices: [100, 103]});
+  const beforeKept = listPendingPaperTrades(api.starship.runtime).length;
+  const crashes: unknown[] = [];
+  const onCrash = (error: unknown) => { crashes.push(error); };
+  process.on('uncaughtException', onCrash);
+  let kept: string;
+  try {
+    kept = await rawExchange(port, Buffer.concat([
+      Buffer.from(`POST /paper/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(firstEvaluate)}\r\nConnection: keep-alive\r\n\r\n${firstEvaluate}`),
+      Buffer.from(`POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${MAX_BODY + 32}\r\nConnection: close\r\n\r\n`),
+      Buffer.alloc(MAX_BODY + 32, 0x62),
+    ]));
+  } finally {
+    process.off('uncaughtException', onCrash);
+  }
+  assert.equal(crashes.length, 0);
+  assert.equal(kept.includes('201'), true);
+  assert.equal(kept.includes('413'), true);
+  assert.equal(listPendingPaperTrades(api.starship.runtime).length, beforeKept + 1);
+
   const approved = await call(port, 'POST', `/approval/${encodeURIComponent(String(trades[0].approvalId))}`, {
     status: 'APPROVED',
     operator: 'OPERATOR',
@@ -316,7 +336,7 @@ try {
 
   const after = await call(port, 'GET', '/approvals');
   const remaining = after.json.pendingTrades as Array<Record<string, unknown>>;
-  assert.equal(remaining.length, 1);
+  assert.equal(remaining.length, beforeKept);
   assert.equal(remaining[0].status, 'PENDING');
   assert.notEqual(remaining[0].approvalId, trades[0].approvalId);
   assert.equal(api.starship.recorder.verify(), true);
