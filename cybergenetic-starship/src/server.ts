@@ -1,3 +1,123 @@
-import {createServer} from 'node:http';import {createStarship} from './starship.js';
-const s=createStarship();const port=Number(process.env.PORT??8787);function json(res:any,code:number,data:unknown){res.writeHead(code,{'content-type':'application/json','access-control-allow-origin':'*'});res.end(JSON.stringify(data));}
-const server=createServer(async(req,res)=>{try{const u=new URL(req.url??'/',`http://${req.headers.host??'localhost'}`);if(req.method==='GET'&&u.pathname==='/health')return json(res,200,{ok:true,system:'CYBERGENETIC-STARSHIP',dna:'CG-DNA-0.1'});if(req.method==='GET'&&u.pathname==='/snapshot')return json(res,200,s.runtime.snapshot());if(req.method==='GET'&&u.pathname==='/recorder')return json(res,200,s.recorder.export());if(req.method==='POST'&&u.pathname==='/event'){let body='';for await(const c of req)body+=c;const x=JSON.parse(body);return json(res,201,s.runtime.ingest(x.source??'API',x.subject??'STARSHIP',x.intent??'OBSERVE',x.action??'EVENT',x.payload??{},x.authority??2,x.capabilities??[]));}if(req.method==='POST'&&u.pathname.startsWith('/approval/')){let body='';for await(const c of req)body+=c;const x=JSON.parse(body||'{}');return json(res,200,s.runtime.decide(u.pathname.split('/').pop()!,x.status,x.operator??'OPERATOR'));}json(res,404,{error:'not_found'});}catch(e){json(res,400,{error:e instanceof Error?e.message:'bad_request'});}});server.listen(port,()=>console.log(`CYBERGENETIC STARSHIP listening on ${port}`));
+import {createServer, type IncomingMessage, type ServerResponse} from 'node:http';
+import {createStarship} from './starship.js';
+import {approvalEffect} from './execution-policy.js';
+import {listPendingPaperTrades, PaperProposalEngine, parsePrices, parseStrategy, resolveTradingMode} from './paper-proposals.js';
+
+const MAX_BODY = 262144;
+
+function json(res: ServerResponse, code: number, data: unknown) {
+  res.writeHead(code, {'content-type': 'application/json', 'access-control-allow-origin': '*'});
+  res.end(JSON.stringify(data));
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    total += buf.length;
+    if (total > MAX_BODY) throw new Error('body_too_large');
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_json');
+  return parsed as Record<string, unknown>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function createOperatorApi(starship = createStarship()) {
+  const engine = new PaperProposalEngine(starship.runtime);
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      if (req.method === 'GET' && url.pathname === '/health') {
+        return json(res, 200, {
+          ok: true,
+          system: 'CYBERGENETIC-STARSHIP',
+          dna: 'CG-DNA-0.1',
+          simulationOnly: true,
+          liveExecutionEnabled: false,
+        });
+      }
+      if (req.method === 'GET' && url.pathname === '/snapshot') return json(res, 200, starship.runtime.snapshot());
+      if (req.method === 'GET' && url.pathname === '/approvals') {
+        const pendingTrades = listPendingPaperTrades(starship.runtime);
+        return json(res, 200, {
+          simulationOnly: true,
+          liveExecutionEnabled: false,
+          pendingTrades,
+          pendingApprovals: starship.runtime.snapshot().pendingApprovals,
+          ...(pendingTrades.length === 0 ? {message: 'no trades to approve'} : {}),
+        });
+      }
+      if (req.method === 'GET' && url.pathname === '/recorder') return json(res, 200, starship.recorder.export());
+      if (req.method === 'POST' && url.pathname === '/paper/evaluate') {
+        const body = await readJson(req);
+        const mode = resolveTradingMode(body.mode);
+        const result = engine.evaluate(parseStrategy(body.strategy), parsePrices(body.prices), mode);
+        return json(res, result.queued ? 201 : 200, {
+          simulationOnly: true,
+          liveExecutionEnabled: false,
+          routedToExchange: false,
+          ...result,
+          pendingTrades: listPendingPaperTrades(starship.runtime),
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/event') {
+        const body = await readJson(req);
+        const payload = isRecord(body.payload) ? body.payload : {};
+        const intent = body.intent ?? 'OBSERVE';
+        const authority = body.authority ?? 2;
+        if (
+          intent !== 'OBSERVE' && intent !== 'LEARN' && intent !== 'COMMUNICATE'
+          && intent !== 'CREATE' && intent !== 'CONTROL' && intent !== 'EXECUTE'
+        ) {
+          throw new Error('invalid_intent');
+        }
+        if (authority !== 1 && authority !== 2 && authority !== 3 && authority !== 4 && authority !== 5) {
+          throw new Error('invalid_authority');
+        }
+        const capabilities = Array.isArray(body.capabilities)
+          ? body.capabilities.filter((item): item is string => typeof item === 'string')
+          : [];
+        const event = starship.runtime.ingest(
+          typeof body.source === 'string' ? body.source : 'API',
+          typeof body.subject === 'string' ? body.subject : 'STARSHIP',
+          intent,
+          typeof body.action === 'string' ? body.action : 'EVENT',
+          payload,
+          authority,
+          capabilities,
+          typeof body.policyDomain === 'string' ? body.policyDomain : 'GENERAL',
+        );
+        return json(res, 201, {simulationOnly: true, liveExecutionEnabled: false, event});
+      }
+      if (req.method === 'POST' && url.pathname.startsWith('/approval/')) {
+        const body = await readJson(req);
+        const status = body.status;
+        if (status !== 'APPROVED' && status !== 'DENIED' && status !== 'ESCALATED') throw new Error('invalid_status');
+        const id = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+        const approval = starship.runtime.decide(id, status, typeof body.operator === 'string' ? body.operator : 'OPERATOR');
+        return json(res, 200, {approval, ...approvalEffect(), simulationOnly: true});
+      }
+      json(res, 404, {error: 'not_found'});
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'bad_request';
+      const code = message === 'live_execution_disabled' ? 403 : 400;
+      json(res, code, {error: message, simulationOnly: true, liveExecutionEnabled: false, routedToExchange: false});
+    }
+  });
+  return {server, starship, engine};
+}
+
+const entry = process.argv[1]?.replace(/\\/g, '/');
+if (entry && (entry.endsWith('/src/server.ts') || entry.endsWith('/dist/server.js'))) {
+  const port = Number(process.env.PORT ?? 8787);
+  const {server} = createOperatorApi();
+  server.listen(port, () => console.log(`CYBERGENETIC STARSHIP listening on ${port}`));
+}
